@@ -1,0 +1,1219 @@
+#!/usr/bin/env python3
+"""yt-grab - queue YouTube downloads on the Pi's MeTube instances.
+
+Usage:
+    yt-grab <url> [audio|video|both]
+    yt-grab reconcile [--reset <video>]
+
+Modes (default: both):
+    audio   FLAC with tags + cover art -> /mnt/media/music/YouTube/
+    video   best-quality merged MKV    -> /mnt/media/media/youtube/
+    both    queue the two jobs above
+
+The default mode submits both halves and verifies the audio half lands on disk
+before returning (polls MeTube's job state and the filesystem, retries once on
+failure, and exits non-zero with a clear message if it still fails). A verified
+FLAC gets ALBUM (and ARTIST, for "Artist - Album" titles) written from its title.
+
+reconcile keeps the two libraries in sync:
+  - Lists every video lacking a FLAC counterpart and submits the missing audio
+    jobs to metube-audio. Videos and FLACs are matched by the PURL YouTube
+    video id embedded in both files; strict normalized-title equality is a
+    fallback when a file lacks the tag. No fuzzy or similarity matching. The
+    source URL comes from the MKV's embedded PURL tag, falling back to
+    MeTube's video history. Audio resubmission is capped at 2 failed
+    attempts; after that the video is logged as unresolved and retried once
+    a day until its audio lands. A run whose video history fetch failed does
+    not count a missing URL against the cap.
+  - Removes orphan FLACs whose paired video has been deleted (deletes in the
+    media app permanently remove the .mkv from disk). Deletion is gated by a durable
+    manifest of known video-FLAC pairs that yt-grab maintains; a FLAC is only
+    ever removed when it belongs to a recorded pair whose video is gone. Pairs
+    are recorded when yt-grab submits both halves, when reconcile fetches a
+    video's audio from its own URL (even if the FLAC title differs), or when a
+    video and FLAC share the same PURL video id or (lacking conflicting ids)
+    the same title; similar-looking titles never create a pair.
+  - Fills in a missing ALBUM tag (and ARTIST, for "Artist - Album" titles) on
+    every FLAC, so DJ sets never show up as "Unknown" in the HEOS browse view.
+  - After any changes, triggers a HEOS controller local-library reindex so DJ
+    sets stay current.
+
+reconcile --reset <video> clears the recorded audio retry attempts for one
+video (match by MKV basename or YouTube video id), prints what was cleared,
+and exits non-zero when the video is unknown. The daily automatic retry covers
+the normal case; --reset is for manual intervention.
+
+Audio jobs go to the metube-audio instance and video jobs to the main
+metube instance, because a single MeTube silently drops a second job for
+a URL that is already in its queue (queue is keyed by canonical URL).
+
+Environment overrides:
+    YT_GRAB_VIDEO_API    default http://127.0.0.1:8091
+    YT_GRAB_AUDIO_API    default http://127.0.0.1:8092/audio
+    YT_GRAB_MEDIA_PATH   path stat'd for /mnt/media free space (default /mnt/media)
+    YT_GRAB_DATA_PATH    path stat'd for /mnt/data free space (default /mnt/data)
+    YT_GRAB_MUSIC_PATH   where the FLAC library is visible for verification (default /mnt/media/music/YouTube;
+                         audio is accepted unverified when this directory is not visible)
+    YT_GRAB_PAIRS_FILE   path to the durable pairs manifest (default ~/.local/share/yt-grab/pairs.json)
+    YT_GRAB_HEOS_API     HEOS controller base URL for reindex (default http://127.0.0.1:8420)
+    YT_GRAB_HEOS_KEY     HEOS controller API key for reindex (default unset; reindex skipped when absent)
+"""
+
+import json
+import os
+import re
+import shutil
+import sys
+import time
+import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
+
+VIDEO_API = os.environ.get("YT_GRAB_VIDEO_API", "http://127.0.0.1:8091")
+AUDIO_API = os.environ.get("YT_GRAB_AUDIO_API", "http://127.0.0.1:8092/audio")
+
+MUSIC_DIR = "/mnt/media/music/YouTube"
+VIDEO_DIR = "/mnt/media/media/youtube"
+MEDIA_MOUNT = "/mnt/media"
+DATA_MOUNT = "/mnt/data"
+
+MEDIA_STAT_PATH = os.environ.get("YT_GRAB_MEDIA_PATH", MEDIA_MOUNT)
+DATA_STAT_PATH = os.environ.get("YT_GRAB_DATA_PATH", DATA_MOUNT)
+MUSIC_VERIFY_PATH = os.environ.get("YT_GRAB_MUSIC_PATH", MUSIC_DIR)
+
+LOW_SPACE_GB = 50
+
+ADD_TIMEOUT_S = 300
+POLL_TIMEOUT_S = 600
+POLL_INTERVAL_S = 5
+HISTORY_APPEAR_TIMEOUT_S = 30
+TAG_MIN_AGE_S = 600
+MAX_AUDIO_ATTEMPTS = 2
+ATTEMPT_RETRY_S = 24 * 3600
+
+HEOS_API = os.environ.get("YT_GRAB_HEOS_API", "http://127.0.0.1:8420")
+HEOS_KEY = os.environ.get("YT_GRAB_HEOS_KEY", "")
+
+DEFAULT_PAIRS_FILE = os.path.expanduser("~/.local/share/yt-grab/pairs.json")
+PAIRS_FILE = os.environ.get("YT_GRAB_PAIRS_FILE", DEFAULT_PAIRS_FILE)
+
+MODES = ("audio", "video", "both")
+SUBCOMMANDS = ("reconcile",)
+
+JOBS = {
+    "audio": {
+        "api": lambda: AUDIO_API,
+        "payload": {"download_type": "audio", "codec": "auto",
+                    "format": "flac", "quality": "best"},
+        "describe": f"audio (FLAC -> {MUSIC_DIR})",
+        "dir": lambda: MUSIC_VERIFY_PATH,
+        "ext": ".flac",
+    },
+    "video": {
+        "api": lambda: VIDEO_API,
+        "payload": {"download_type": "video", "codec": "auto",
+                    "format": "any", "quality": "best"},
+        "describe": f"video (MKV -> {VIDEO_DIR})",
+        "dir": lambda: VIDEO_DIR,
+        "ext": ".mkv",
+    },
+}
+
+_UNICODE_NORMALIZE_MAP = str.maketrans({
+    "\uff5c": "|",
+    "\uff0d": "-",
+    "\uff08": "(",
+    "\uff09": ")",
+    "\uff0c": ",",
+    "\uff1a": ":",
+    "\uff01": "!",
+    "\uff1f": "?",
+    "\u2018": "'",
+    "\u2019": "'",
+    "\u201c": '"',
+    "\u201d": '"',
+    "\u2013": "-",
+    "\u2014": "-",
+    "\u2026": "...",
+})
+
+
+def _ensure_dir(path):
+    d = os.path.dirname(path)
+    if d and not os.path.isdir(d):
+        os.makedirs(d, exist_ok=True)
+
+
+# ---- manifest ------------------------------------------------------------------
+
+def _load_pairs():
+    """Return list of {video, flac[, url]} dicts from the durable pairs manifest.
+    A pair whose video is None is pending: its video filename is resolved from
+    MeTube's video history by URL once the video download finishes."""
+    if not os.path.isfile(PAIRS_FILE):
+        return []
+    try:
+        with open(PAIRS_FILE, "r") as fh:
+            data = json.load(fh)
+    except (ValueError, OSError):
+        return []
+    if isinstance(data, dict):
+        return data.get("pairs", [])
+    return []
+
+
+def _save_pairs(pairs):
+    """Atomically write the pairs list to the manifest file, preserving any
+    existing metadata sections (e.g. attempts)."""
+    existing = {}
+    if os.path.isfile(PAIRS_FILE):
+        try:
+            with open(PAIRS_FILE, "r") as fh:
+                existing = json.load(fh)
+        except (ValueError, OSError):
+            pass
+    data = {"version": 1, "pairs": pairs}
+    if isinstance(existing, dict):
+        data.setdefault("attempts", existing.get("attempts", {}))
+    tmp = PAIRS_FILE + ".tmp"
+    _ensure_dir(PAIRS_FILE)
+    with open(tmp, "w") as fh:
+        json.dump(data, fh, indent=2)
+    os.replace(tmp, PAIRS_FILE)
+
+
+def _load_attempts():
+    """Return {mkv_basename: {"count", "last"}} from the manifest."""
+    if not os.path.isfile(PAIRS_FILE):
+        return {}
+    try:
+        with open(PAIRS_FILE, "r") as fh:
+            data = json.load(fh)
+    except (ValueError, OSError):
+        return {}
+    return data.get("attempts", {}) if isinstance(data, dict) else {}
+
+
+def _save_attempts(attempts):
+    """Update only the attempts section, preserving pairs."""
+    existing = {}
+    if os.path.isfile(PAIRS_FILE):
+        try:
+            with open(PAIRS_FILE, "r") as fh:
+                existing = json.load(fh)
+        except (ValueError, OSError):
+            pass
+    if not isinstance(existing, dict):
+        existing = {}
+    existing["attempts"] = attempts
+    tmp = PAIRS_FILE + ".tmp"
+    _ensure_dir(PAIRS_FILE)
+    with open(tmp, "w") as fh:
+        json.dump(existing, fh, indent=2)
+    os.replace(tmp, PAIRS_FILE)
+
+
+def _attempt_state(mkv_basename):
+    """Return (failed attempt count, time of the last failure) for a video."""
+    entry = _load_attempts().get(mkv_basename)
+    if isinstance(entry, dict):
+        return int(entry.get("count", 0)), float(entry.get("last", 0))
+    if isinstance(entry, int):
+        return entry, 0.0
+    return 0, 0.0
+
+
+def _mark_attempt(mkv_basename):
+    """Record a failed audio attempt for *mkv_basename*. Returns the new count."""
+    attempts = _load_attempts()
+    count = _attempt_state(mkv_basename)[0] + 1
+    attempts[mkv_basename] = {"count": count, "last": time.time()}
+    _save_attempts(attempts)
+    return count
+
+
+def _clear_attempts(mkv_basename):
+    """Forget failed attempts for *mkv_basename* once its audio has landed."""
+    attempts = _load_attempts()
+    if attempts.pop(mkv_basename, None) is not None:
+        _save_attempts(attempts)
+
+
+def _add_pair(video, flac, url=None):
+    """Record a video->flac pair. Each video and each FLAC belongs to at most
+    one pair; a pending pair (video None) gains its video when one is given."""
+    pairs = _load_pairs()
+    for p in pairs:
+        if video is not None and p.get("video") == video:
+            return
+        if p.get("flac") == flac:
+            if p.get("video") is None and video is not None:
+                p["video"] = video
+                _save_pairs(pairs)
+            return
+    pair = {"video": video, "flac": flac}
+    if url:
+        pair["url"] = url
+    pairs.append(pair)
+    _save_pairs(pairs)
+
+
+def _remove_pair_by_video(video_basename, pairs):
+    """Return a new pairs list with any entry matching *video_basename* removed."""
+    return [p for p in pairs if p.get("video") != video_basename]
+
+
+# ---- MeTube helpers ------------------------------------------------------------
+
+def _fetch_history(api_url):
+    """GET /history from a MeTube instance. Returns parsed JSON dict."""
+    req = urllib.request.Request(
+        api_url.rstrip("/") + "/history",
+        headers={"Accept": "application/json"},
+        method="GET",
+    )
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        return json.loads(resp.read().decode())
+
+
+def _video_key(url):
+    """Identify a YouTube video independent of URL shape (youtu.be, extra
+    query params, shorts/live paths). Non-YouTube URLs are their own key."""
+    url = url or ""
+    parts = urllib.parse.urlsplit(url)
+    host = parts.netloc.lower().split(":")[0]
+    vid = ""
+    if host == "youtu.be" or host.endswith(".youtu.be"):
+        vid = parts.path.strip("/").split("/")[0]
+    elif host == "youtube.com" or host.endswith(".youtube.com"):
+        vid = urllib.parse.parse_qs(parts.query).get("v", [""])[0]
+        if not vid:
+            m = re.match(r"/(?:shorts|live|embed|v)/([^/?#]+)", parts.path)
+            vid = m.group(1) if m else ""
+    return vid or url
+
+
+def _job_identity(job):
+    return (job.get("id"), job.get("url"), job.get("timestamp"))
+
+
+def _find_job_in_history(history, url, exclude=()):
+    """Return the job for *url*, preferring live queue/pending entries over
+    done ones and skipping any job whose identity is in *exclude*."""
+    key = _video_key(url)
+    for bucket in ("queue", "pending", "done"):
+        for job in history.get(bucket, ()):
+            if _video_key(job.get("url")) != key and job.get("id") != key:
+                continue
+            if _job_identity(job) in exclude:
+                continue
+            return job
+    return None
+
+
+def _snapshot_jobs(url, api_url):
+    """Identities of every job for *url* already in history, so a later poll
+    can tell a freshly submitted job from a stale one."""
+    try:
+        history = _fetch_history(api_url)
+    except (urllib.error.URLError, OSError, ValueError):
+        return set()
+    key = _video_key(url)
+    return {
+        _job_identity(job)
+        for bucket in ("queue", "pending", "done")
+        for job in history.get(bucket, ())
+        if _video_key(job.get("url")) == key or job.get("id") == key
+    }
+
+
+def _verify_file_on_disk(directory, filename):
+    if not filename:
+        return False
+    return os.path.isfile(os.path.join(directory, filename))
+
+
+def _poll_job(url, api_url, timeout_s=None, interval_s=None, exclude=()):
+    timeout_s = POLL_TIMEOUT_S if timeout_s is None else timeout_s
+    interval_s = POLL_INTERVAL_S if interval_s is None else interval_s
+    deadline = time.monotonic() + timeout_s
+    appear_deadline = time.monotonic() + HISTORY_APPEAR_TIMEOUT_S
+
+    while time.monotonic() < deadline:
+        try:
+            history = _fetch_history(api_url)
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            return None, f"failed to fetch history at {api_url}: {exc}"
+
+        job = _find_job_in_history(history, url, exclude)
+        if job is None:
+            if time.monotonic() < appear_deadline:
+                time.sleep(interval_s)
+                continue
+            return None, f"job for {url} never appeared in {api_url}/history"
+
+        if job.get("status") == "error":
+            msg = job.get("msg") or job.get("error") or "unknown error"
+            return job, f"MeTube job failed: {msg}"
+
+        if job.get("status") == "finished":
+            return job, None
+
+        time.sleep(interval_s)
+
+    return None, f"timed out after {timeout_s}s waiting for job to finish"
+
+
+def _enqueue_one_attempt(url, kind):
+    job = JOBS[kind]
+    body = dict(job["payload"], url=url, folder="", custom_name_prefix="",
+                playlist_item_limit=0, auto_start=True)
+    req = urllib.request.Request(
+        job["api"]().rstrip("/") + "/add",
+        data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=ADD_TIMEOUT_S) as resp:
+            reply = json.loads(resp.read().decode())
+    except urllib.error.HTTPError as exc:
+        return f"MeTube returned HTTP {exc.code} at {job['api']()}"
+    except urllib.error.URLError as exc:
+        return f"MeTube unreachable at {job['api']()}: {exc.reason}"
+    except (ValueError, OSError) as exc:
+        return f"MeTube gave an unusable reply: {exc}"
+    if reply.get("status") != "ok":
+        return f"MeTube rejected the URL: {reply.get('msg', 'unknown error')}"
+    return None
+
+
+def enqueue(url, kind):
+    return _enqueue_one_attempt(url, kind)
+
+
+def _enqueue_and_verify_once(url, kind):
+    job = JOBS[kind]
+    api = job["api"]()
+    directory = job["dir"]()
+
+    before = _snapshot_jobs(url, api)
+    error = _enqueue_one_attempt(url, kind)
+    if error:
+        return error, None
+
+    job_dict, poll_err = _poll_job(url, api, exclude=before)
+    if poll_err:
+        return poll_err, None
+
+    filename = job_dict.get("filename") or ""
+    if not os.path.isdir(directory):
+        print(f"yt-grab: {directory} not visible here; accepting MeTube's "
+              f"finished status for {filename or kind} without an on-disk check",
+              file=sys.stderr)
+        return None, filename
+    if not _verify_file_on_disk(directory, filename):
+        return (f"MeTube reports job finished but {filename or '(no file)'} "
+                f"not found in {directory}"), None
+    if kind == "audio":
+        _tag_flac_logged(os.path.join(directory, filename))
+    return None, filename
+
+
+def enqueue_and_verify(url, kind):
+    """Enqueue *kind* for *url*, poll until the output file lands, retry once.
+    Returns (error_string, filename) -- filename is the output basename on success."""
+    error, filename = _enqueue_and_verify_once(url, kind)
+    if error is None:
+        return None, filename
+
+    print(f"yt-grab: {kind} job failed; retrying once ({error})", file=sys.stderr)
+    time.sleep(POLL_INTERVAL_S)
+    error, filename = _enqueue_and_verify_once(url, kind)
+    if error:
+        return f"retry also failed: {error}", None
+    return None, filename
+
+
+def _finished_video_filename(job):
+    """The video filename of a finished job, only once that MKV is actually on
+    disk (MeTube can report 'finished' without writing any output)."""
+    if not job or job.get("status") != "finished" or not job.get("filename"):
+        return None
+    if not os.path.isfile(os.path.join(VIDEO_DIR, job["filename"])):
+        return None
+    return job["filename"]
+
+
+def _record_pair_for_url(url, flac):
+    """Record the pair for a URL whose video and audio yt-grab both submitted.
+    The video filename is taken from MeTube's video history when that job has
+    already finished and its file exists; otherwise the pair stays pending
+    until reconcile."""
+    try:
+        vjob = _find_job_in_history(_fetch_history(VIDEO_API), url)
+    except (urllib.error.URLError, OSError, ValueError):
+        vjob = None
+    _add_pair(_finished_video_filename(vjob), flac, url=url)
+
+
+# ---- FLAC tags -----------------------------------------------------------------
+
+_FLAC_STREAMINFO = 0
+_FLAC_VORBIS_COMMENT = 4
+_ARTIST_ALBUM_RE = re.compile(
+    r"^(?:(?P<artist>.+?)\s+[-–—－]\s+)?(?P<album>.+)$", re.S)
+
+
+def _title_tags(title):
+    """ALBUM (and ARTIST when the title reads "Artist - Album") from a title."""
+    m = _ARTIST_ALBUM_RE.match(title.strip())
+    tags = {"ALBUM": m.group("album").strip()}
+    if m.group("artist"):
+        tags["ARTIST"] = m.group("artist").strip()
+    return tags
+
+
+def _read_flac_blocks(fh):
+    """Read the metadata blocks of an open FLAC file as [(type, data)],
+    leaving *fh* positioned at the first audio frame."""
+    if fh.read(4) != b"fLaC":
+        raise ValueError("not a FLAC file")
+    blocks = []
+    last = False
+    while not last:
+        header = fh.read(4)
+        if len(header) != 4:
+            raise ValueError("truncated FLAC metadata")
+        last = bool(header[0] & 0x80)
+        length = int.from_bytes(header[1:], "big")
+        data = fh.read(length)
+        if len(data) != length:
+            raise ValueError("truncated FLAC metadata")
+        blocks.append((header[0] & 0x7F, data))
+    if not blocks or blocks[0][0] != _FLAC_STREAMINFO:
+        raise ValueError("FLAC file has no STREAMINFO block")
+    return blocks
+
+
+def _parse_vorbis_comment(data):
+    """Return (vendor bytes, [raw 'KEY=value' entry bytes])."""
+    def u32(pos):
+        if pos + 4 > len(data):
+            raise ValueError("truncated Vorbis comment")
+        return int.from_bytes(data[pos:pos + 4], "little")
+    vendor_len = u32(0)
+    pos = 4 + vendor_len
+    vendor = data[4:pos]
+    count = u32(pos)
+    pos += 4
+    entries = []
+    for _ in range(count):
+        n = u32(pos)
+        pos += 4
+        if pos + n > len(data):
+            raise ValueError("truncated Vorbis comment")
+        entries.append(data[pos:pos + n])
+        pos += n
+    return vendor, entries
+
+
+def _build_vorbis_comment(vendor, entries):
+    out = [len(vendor).to_bytes(4, "little"), vendor,
+           len(entries).to_bytes(4, "little")]
+    for entry in entries:
+        out += [len(entry).to_bytes(4, "little"), entry]
+    return b"".join(out)
+
+
+def _entry_key(entry):
+    return entry.split(b"=", 1)[0].decode("ascii", "replace").upper()
+
+
+def read_flac_tags(path):
+    """Return {KEY: first value} from a FLAC file's Vorbis comment."""
+    with open(path, "rb") as fh:
+        blocks = _read_flac_blocks(fh)
+    tags = {}
+    for btype, data in blocks:
+        if btype == _FLAC_VORBIS_COMMENT:
+            for entry in _parse_vorbis_comment(data)[1]:
+                key, _, value = entry.decode("utf-8", "replace").partition("=")
+                tags.setdefault(key.upper(), value)
+    return tags
+
+
+def _write_flac_tags(path, updates):
+    """Replace the tags named in *updates* and rewrite the file atomically."""
+    tmp = path + ".yt-grab.tmp"
+    with open(path, "rb") as src:
+        blocks = _read_flac_blocks(src)
+        index = next((i for i, (t, _) in enumerate(blocks)
+                      if t == _FLAC_VORBIS_COMMENT), None)
+        if index is None:
+            vendor, entries = b"yt-grab", []
+            blocks.insert(1, (_FLAC_VORBIS_COMMENT, b""))
+            index = 1
+        else:
+            vendor, entries = _parse_vorbis_comment(blocks[index][1])
+        entries = [e for e in entries if _entry_key(e) not in updates]
+        entries += [f"{k}={v}".encode("utf-8") for k, v in updates.items()]
+        data = _build_vorbis_comment(vendor, entries)
+        if len(data) >= 1 << 24:
+            raise ValueError("Vorbis comment too large")
+        blocks[index] = (_FLAC_VORBIS_COMMENT, data)
+        try:
+            with open(tmp, "wb") as dst:
+                dst.write(b"fLaC")
+                for i, (btype, bdata) in enumerate(blocks):
+                    flag = 0x80 if i == len(blocks) - 1 else 0
+                    dst.write(bytes([flag | btype]))
+                    dst.write(len(bdata).to_bytes(3, "big"))
+                    dst.write(bdata)
+                shutil.copyfileobj(src, dst, 1 << 20)
+            shutil.copymode(path, tmp)
+        except BaseException:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+            raise
+    os.replace(tmp, path)
+
+
+def ensure_title_tags(path):
+    """Fill in ALBUM (and ARTIST for "Artist - Album" titles) from the FLAC's
+    TITLE tag, or its filename, when ALBUM is missing. Returns the tags written,
+    or None when the file already had an album."""
+    tags = read_flac_tags(path)
+    album = tags.get("ALBUM", "").strip()
+    if album and album.lower() != "unknown":
+        return None
+    title = tags.get("TITLE", "").strip()
+    if not title:
+        title = os.path.splitext(os.path.basename(path))[0]
+    updates = _title_tags(title)
+    _write_flac_tags(path, updates)
+    return updates
+
+
+def _tag_flac_logged(path):
+    """ensure_title_tags with outcomes reported; returns True when tags changed."""
+    try:
+        updates = ensure_title_tags(path)
+    except (OSError, ValueError) as exc:
+        print(f"WARNING: could not tag {os.path.basename(path)}: {exc}",
+              file=sys.stderr)
+        return False
+    if updates:
+        shown = ", ".join(f"{k}={v}" for k, v in sorted(updates.items()))
+        print(f"tagged {os.path.basename(path)}: {shown}")
+        return True
+    return False
+
+
+def free_space_report():
+    lines = []
+    for mount, stat_path, always in ((MEDIA_MOUNT, MEDIA_STAT_PATH, True),
+                                     (DATA_MOUNT, DATA_STAT_PATH, False)):
+        try:
+            usage = shutil.disk_usage(stat_path)
+        except OSError:
+            if always:
+                lines.append(f"(free-space unavailable: {mount} not found)")
+            continue
+        free_gb = usage.free / 1e9
+        total_gb = usage.total / 1e9
+        mount_low = free_gb < LOW_SPACE_GB
+        if always or mount_low:
+            lines.append(f"{mount}: {free_gb:.1f} GB free of {total_gb:.1f} GB")
+        if mount_low:
+            lines.append(f"WARNING: {mount} below {LOW_SPACE_GB} GB free")
+    return lines
+
+
+# ---- HEOS reindex --------------------------------------------------------------
+
+def _trigger_heos_reindex():
+    """POST /library/reindex-local to the HEOS controller.
+    Returns 'ok' on success, 'skipped' when HEOS_KEY is unset, or an error string."""
+    if not HEOS_KEY:
+        return "skipped"
+    try:
+        url = f"{HEOS_API.rstrip('/')}/library/reindex-local"
+        req = urllib.request.Request(
+            url,
+            headers={"Authorization": f"Bearer {HEOS_KEY}"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            reply = json.loads(resp.read().decode())
+        if reply.get("status") not in ("ok", "indexing"):
+            return f"HEOS reindex returned unexpected status: {reply}"
+        return "ok"
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        return f"HEOS reindex failed: {exc}"
+
+
+# ---- reconcile -----------------------------------------------------------------
+
+def _normalize_title(title):
+    stem = unicodedata.normalize("NFC", title)
+    stem = stem.translate(_UNICODE_NORMALIZE_MAP)
+    stem = stem.lower()
+    stem = re.sub(r"\s+", " ", stem).strip()
+    return stem
+
+
+def reconcile_reset(video_arg):
+    """Clear recorded audio retry attempts for one video. Matches by MKV
+    basename (with or without .mkv extension) or YouTube video id. Returns
+    an error string or None on success; prints what was cleared."""
+    if _YOUTUBE_ID_RE.fullmatch(video_arg):
+        for mkv_stem in sorted(_list_files(VIDEO_DIR, ".mkv")):
+            if _mkv_id(mkv_stem) == video_arg:
+                mkv_basename = mkv_stem + ".mkv"
+                break
+        else:
+            return f"no video found with id '{video_arg}'"
+    else:
+        mkv_basename = video_arg if video_arg.endswith(".mkv") else video_arg + ".mkv"
+        if not os.path.isfile(os.path.join(VIDEO_DIR, mkv_basename)):
+            return f"no video found: '{video_arg}'"
+
+    attempts, last = _attempt_state(mkv_basename)
+    _clear_attempts(mkv_basename)
+
+    if attempts > 0:
+        print(f"reset {attempts} failed attempt(s) for: {mkv_basename}")
+    else:
+        print(f"no attempts to reset for: {mkv_basename}")
+    return None
+
+
+def _list_files(directory, ext):
+    if not os.path.isdir(directory):
+        return set()
+    stems = set()
+    for name in os.listdir(directory):
+        if name.endswith(ext):
+            stems.add(name[:-len(ext)])
+    return stems
+
+
+def _find_url_for_title(title, video_history):
+    for job in video_history.get("done", ()):
+        if job.get("title") == title:
+            return job.get("url")
+    return None
+
+
+_EBML_HEADER = 0x1A45DFA3
+_MKV_SEGMENT = 0x18538067
+_MKV_TAGS = 0x1254C367
+_MKV_TAG = 0x7373
+_MKV_SIMPLETAG = 0x67C8
+_MKV_TAGNAME = 0x45A3
+_MKV_TAGSTRING = 0x4487
+_MKV_MAX_TAGS_BYTES = 16 * 1024 * 1024
+_YOUTUBE_ID_RE = re.compile(r"[A-Za-z0-9_-]{11}")
+
+
+def _ebml_vint(data, pos, keep_marker=False):
+    """Decode the EBML variable-length integer at data[pos].
+    Returns (value, next_pos, is_unknown_size)."""
+    if pos >= len(data):
+        raise ValueError("truncated EBML element")
+    first = data[pos]
+    length = 1
+    while length <= 8 and not first & (0x80 >> (length - 1)):
+        length += 1
+    if length > 8 or pos + length > len(data):
+        raise ValueError("invalid EBML variable-length integer")
+    value = first if keep_marker else first & (0xFF >> length)
+    for byte in data[pos + 1:pos + length]:
+        value = (value << 8) | byte
+    unknown = not keep_marker and value == (1 << (7 * length)) - 1
+    return value, pos + length, unknown
+
+
+def _ebml_children(data, start=0, end=None):
+    """Yield (element_id, payload_start, payload_end) for each child element."""
+    end = len(data) if end is None else end
+    pos = start
+    while pos < end:
+        elem_id, pos, _ = _ebml_vint(data, pos, keep_marker=True)
+        size, pos, unknown = _ebml_vint(data, pos)
+        if unknown or pos + size > end:
+            raise ValueError("EBML element overruns its parent")
+        yield elem_id, pos, pos + size
+        pos += size
+
+
+def _mkv_element_header(fh):
+    """Read one element header from a file. Returns (id, size or None when
+    unknown), leaving the file at the payload; None at end of file."""
+    offset = fh.tell()
+    head = fh.read(12)
+    if not head:
+        return None
+    elem_id, pos, _ = _ebml_vint(head, 0, keep_marker=True)
+    size, pos, unknown = _ebml_vint(head, pos)
+    fh.seek(offset + pos)
+    return elem_id, None if unknown else size
+
+
+def _mkv_tags_elements(fh):
+    """Yield the payload of every top-level Tags element of a Matroska file,
+    seeking past everything else (clusters, attachments)."""
+    header = _mkv_element_header(fh)
+    if header is None or header[0] != _EBML_HEADER or header[1] is None:
+        raise ValueError("not a Matroska file")
+    fh.seek(header[1], os.SEEK_CUR)
+    header = _mkv_element_header(fh)
+    if header is None or header[0] != _MKV_SEGMENT:
+        raise ValueError("Matroska file has no Segment")
+    segment_end = None if header[1] is None else fh.tell() + header[1]
+    while segment_end is None or fh.tell() < segment_end:
+        header = _mkv_element_header(fh)
+        if header is None or header[1] is None:
+            return
+        elem_id, size = header
+        if elem_id != _MKV_TAGS:
+            fh.seek(size, os.SEEK_CUR)
+            continue
+        if size > _MKV_MAX_TAGS_BYTES:
+            raise ValueError("Matroska Tags element too large")
+        data = fh.read(size)
+        if len(data) != size:
+            raise ValueError("truncated Matroska Tags element")
+        yield data
+
+
+def _mkv_purl(tags):
+    """The TagString of the first SimpleTag named PURL in a Tags payload."""
+    for tag_id, tag_start, tag_end in _ebml_children(tags):
+        if tag_id != _MKV_TAG:
+            continue
+        for simple_id, simple_start, simple_end in _ebml_children(tags, tag_start, tag_end):
+            if simple_id != _MKV_SIMPLETAG:
+                continue
+            name = value = None
+            for child_id, start, end in _ebml_children(tags, simple_start, simple_end):
+                if child_id == _MKV_TAGNAME:
+                    name = tags[start:end].rstrip(b"\0").decode("utf-8", "replace")
+                elif child_id == _MKV_TAGSTRING:
+                    value = tags[start:end].rstrip(b"\0").decode("utf-8", "replace")
+            if name is not None and name.upper() == "PURL" and value:
+                return value
+    return None
+
+
+def _read_url_from_mkv(mkv_path):
+    """Read the YouTube URL of a yt-dlp-produced MKV from its PURL tag.
+
+    yt-dlp's FFmpegMetadata stores the source URL in the Matroska SimpleTag
+    named PURL. Only that tag is read (the description often links other
+    videos), and only a well-formed YouTube video id is accepted. Returns the
+    canonical watch URL, or None when the file has no usable PURL tag."""
+    purl = None
+    try:
+        with open(mkv_path, "rb") as fh:
+            for tags in _mkv_tags_elements(fh):
+                purl = _mkv_purl(tags)
+                if purl:
+                    break
+    except (OSError, ValueError):
+        return None
+    if not purl:
+        return None
+    vid = _video_key(purl.strip())
+    if not _YOUTUBE_ID_RE.fullmatch(vid):
+        return None
+    return f"https://www.youtube.com/watch?v={vid}"
+
+
+def _find_url_by_filename_match(filename_stem, video_history):
+    """URL of the history job that wrote *filename_stem*, matching filenames
+    after normalizing punctuation variants and case. A job's filename names one
+    file, so a merely similar filename always belongs to a different video."""
+    wanted = _normalize_title(filename_stem)
+    for job in video_history.get("done", ()):
+        job_filename = job.get("filename", "")
+        if job_filename and _normalize_title(os.path.splitext(job_filename)[0]) == wanted:
+            return job.get("url")
+    return None
+
+
+def _read_url_from_flac(flac_path):
+    """Read the YouTube URL from a FLAC file's PURL Vorbis comment tag.
+    Returns the canonical watch URL or None."""
+    try:
+        tags = read_flac_tags(flac_path)
+    except (OSError, ValueError):
+        return None
+    purl = tags.get("PURL", "").strip()
+    if not purl:
+        return None
+    vid = _video_key(purl)
+    if not _YOUTUBE_ID_RE.fullmatch(vid):
+        return None
+    return f"https://www.youtube.com/watch?v={vid}"
+
+
+def _mkv_id(mkv_stem):
+    """Video ID (the YouTube v= part) from an MKV's PURL tag, or None."""
+    url = _read_url_from_mkv(os.path.join(VIDEO_DIR, mkv_stem + ".mkv"))
+    return _video_key(url) if url else None
+
+
+def _flac_id(flac_stem):
+    """Video ID (the YouTube v= part) from a FLAC's PURL tag, or None."""
+    url = _read_url_from_flac(os.path.join(MUSIC_DIR, flac_stem + ".flac"))
+    return _video_key(url) if url else None
+
+
+def _find_flac_by_id(flac_stems, vid):
+    """Return the FLAC basename whose PURL matches *vid*, or None."""
+    for flac_stem in flac_stems:
+        if _flac_id(flac_stem) == vid:
+            return flac_stem + ".flac"
+    return None
+
+
+def _resolve_pending_pairs(pairs, video_history):
+    """Fill in the video of pending pairs from finished video jobs, by URL."""
+    changed = False
+    for pair in pairs:
+        if pair.get("video") is not None or not pair.get("url"):
+            continue
+        video = _finished_video_filename(_find_job_in_history(video_history, pair["url"]))
+        if video:
+            pair["video"] = video
+            changed = True
+    return changed
+
+
+def _backfill_pairs(pairs, mkv_stems, flac_stems):
+    """Pair a video with the FLAC of equal PURL video id, or the same title
+    (after normalizing punctuation variants and case) as a fallback. Only
+    exact title/id matches are paired, and a file that already belongs to
+    a pair is left alone."""
+    paired_videos = {p.get("video") for p in pairs}
+    paired_flacs = {p.get("flac") for p in pairs}
+    paired_mkv_ids = {p.get("mkv_id") for p in pairs if p.get("mkv_id")}
+
+    # Map FLACs by video id and by normalized title.
+    flacs_by_id = {}
+    flacs_by_title = {}
+    flac_ids = {}
+    for flac_stem in flac_stems:
+        if flac_stem + ".flac" in paired_flacs:
+            continue
+        vid = flac_ids[flac_stem] = _flac_id(flac_stem)
+        if vid:
+            flacs_by_id.setdefault(vid, []).append(flac_stem)
+        flacs_by_title.setdefault(_normalize_title(flac_stem), []).append(flac_stem)
+
+    changed = False
+    for mkv_stem in sorted(mkv_stems):
+        mkv_basename = mkv_stem + ".mkv"
+        if mkv_basename in paired_videos:
+            continue
+        flac_stem = None
+
+        # Match by video id first (even when titles differ, e.g. a retitled DJ set).
+        vid = _mkv_id(mkv_stem)
+        if vid and vid not in paired_mkv_ids:
+            candidates = flacs_by_id.get(vid, [])
+            flac_stem = candidates[0] if len(candidates) == 1 else None
+
+        # Fall back to strict normalized title match, unless both files
+        # carry PURL ids that differ.
+        if flac_stem is None:
+            candidates = [c for c in flacs_by_title.get(_normalize_title(mkv_stem), [])
+                          if not _ids_conflict(vid, flac_ids.get(c))]
+            if mkv_stem in candidates:
+                flac_stem = mkv_stem
+            elif len(candidates) == 1:
+                flac_stem = candidates[0]
+
+        if flac_stem is None or flac_stem + ".flac" in paired_flacs:
+            continue
+        pair = {"video": mkv_basename, "flac": flac_stem + ".flac"}
+        if vid:
+            pair["mkv_id"] = vid
+        pairs.append(pair)
+        paired_videos.add(mkv_basename)
+        paired_flacs.add(flac_stem + ".flac")
+        if vid:
+            paired_mkv_ids.add(vid)
+        changed = True
+    return changed
+
+
+def _ids_conflict(mkv_id, flac_id):
+    """True when both files carry PURL video ids and they differ."""
+    return bool(mkv_id and flac_id and mkv_id != flac_id)
+
+
+def _flac_owners(pairs, mkv_stems, flac_stems):
+    """Map each FLAC stem to the MKV stems that own it: through a manifest pair
+    whose video is present, through equal PURL video id, or as a fallback
+    through an identical (normalized) title when the PURL ids don't conflict."""
+    owners = {}
+    for pair in pairs:
+        video, flac = pair.get("video"), pair.get("flac")
+        if not video or not flac:
+            continue
+        mkv_stem, flac_stem = os.path.splitext(video)[0], os.path.splitext(flac)[0]
+        if mkv_stem in mkv_stems and flac_stem in flac_stems:
+            owners.setdefault(flac_stem, set()).add(mkv_stem)
+
+    # Match by video id.
+    mkv_ids = {mkv_stem: _mkv_id(mkv_stem) for mkv_stem in mkv_stems}
+    flac_ids = {flac_stem: _flac_id(flac_stem) for flac_stem in flac_stems}
+    mkvs_by_id = {}
+    for mkv_stem, vid in mkv_ids.items():
+        if vid:
+            mkvs_by_id.setdefault(vid, set()).add(mkv_stem)
+    for flac_stem, vid in flac_ids.items():
+        if vid and vid in mkvs_by_id:
+            for mkv_stem in mkvs_by_id[vid]:
+                owners.setdefault(flac_stem, set()).add(mkv_stem)
+
+    # Fallback: match by normalized title.
+    mkvs_by_title = {}
+    for mkv_stem in mkv_stems:
+        mkvs_by_title.setdefault(_normalize_title(mkv_stem), set()).add(mkv_stem)
+    for flac_stem in flac_stems:
+        for mkv_stem in mkvs_by_title.get(_normalize_title(flac_stem), ()):
+            if not _ids_conflict(mkv_ids[mkv_stem], flac_ids[flac_stem]):
+                owners.setdefault(flac_stem, set()).add(mkv_stem)
+    return owners
+
+
+def _videos_with_flac(owners):
+    """MKV stems that have a FLAC counterpart: through a manifest pair or a
+    strict normalized exact-title match (as computed by _flac_owners)."""
+    covered = set()
+    for owning in owners.values():
+        covered |= owning
+    return covered
+
+
+def _remove_orphans(pairs):
+    """Delete FLACs whose recorded video is gone. Returns (kept_pairs, removed).
+    Nothing is touched when the video library itself is missing."""
+    if not os.path.isdir(VIDEO_DIR):
+        print(f"WARNING: {VIDEO_DIR} not found; skipping orphan FLAC cleanup",
+              file=sys.stderr)
+        return list(pairs), 0
+    kept = []
+    removed = 0
+    for pair in pairs:
+        video_basename = pair.get("video")
+        if video_basename is None or os.path.isfile(os.path.join(VIDEO_DIR, video_basename)):
+            kept.append(pair)
+            continue
+        flac_basename = pair["flac"]
+        flac_path = os.path.join(MUSIC_DIR, flac_basename)
+        if os.path.isfile(flac_path):
+            try:
+                os.remove(flac_path)
+            except OSError as exc:
+                print(f"failed to remove orphan FLAC {flac_basename}: {exc}", file=sys.stderr)
+                kept.append(pair)
+                continue
+            print(f"removed orphan FLAC: {flac_basename} (video {video_basename} deleted)")
+            removed += 1
+    return kept, removed
+
+
+def _tag_library():
+    """Fill in missing ALBUM/ARTIST tags across the FLAC library. Files that
+    changed recently are skipped, since MeTube may still be writing them."""
+    changed = False
+    now = time.time()
+    for flac_stem in sorted(_list_files(MUSIC_DIR, ".flac")):
+        path = os.path.join(MUSIC_DIR, flac_stem + ".flac")
+        try:
+            if now - os.path.getmtime(path) < TAG_MIN_AGE_S:
+                continue
+        except OSError:
+            continue
+        if _tag_flac_logged(path):
+            changed = True
+    return changed
+
+
+def reconcile():
+    """Sync the two libraries: backfill missing audio, clean orphans, tag, reindex."""
+    mkv_stems = _list_files(VIDEO_DIR, ".mkv")
+    flac_stems = _list_files(MUSIC_DIR, ".flac")
+
+    if not mkv_stems and not flac_stems:
+        print("No files found in either library -- nothing to reconcile.")
+        return None
+
+    history_ok = True
+    try:
+        video_history = _fetch_history(VIDEO_API)
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        print(f"failed to fetch video history from {VIDEO_API}: {exc}", file=sys.stderr)
+        video_history = {"done": [], "queue": [], "pending": []}
+        history_ok = False
+
+    # 1. Manifest upkeep, then orphan cleanup: remove FLACs whose paired video is gone.
+    pairs = _load_pairs()
+    pairs_changed = _resolve_pending_pairs(pairs, video_history)
+    pairs_changed |= _backfill_pairs(pairs, mkv_stems, flac_stems)
+    kept_pairs, removed = _remove_orphans(pairs)
+    if pairs_changed or len(kept_pairs) != len(pairs):
+        _save_pairs(kept_pairs)
+    changes_made = removed > 0
+
+    # 2. Missing audio: submit for videos without a FLAC counterpart.
+    # Re-read filesystem since we may have removed files above.
+    current_flac_stems = _list_files(MUSIC_DIR, ".flac")
+    owners = _flac_owners(kept_pairs, mkv_stems, current_flac_stems)
+    covered = _videos_with_flac(owners)
+
+    for mkv_stem in sorted(mkv_stems):
+        if mkv_stem in covered:
+            continue
+
+        mkv_basename = mkv_stem + ".mkv"
+        attempts, last = _attempt_state(mkv_basename)
+        if attempts >= MAX_AUDIO_ATTEMPTS and time.time() - last < ATTEMPT_RETRY_S:
+            print(f"unresolved ({attempts} attempts): {mkv_stem}", file=sys.stderr)
+            continue
+
+        print(f"missing FLAC for: {mkv_stem}")
+        url = _read_url_from_mkv(os.path.join(VIDEO_DIR, mkv_basename))
+        if url is None:
+            url = _find_url_for_title(mkv_stem, video_history)
+        if url is None:
+            url = _find_url_by_filename_match(mkv_stem, video_history)
+        if url is None:
+            print(f"  -> cannot find URL for '{mkv_stem}'", file=sys.stderr)
+            if history_ok:
+                _mark_attempt(mkv_basename)
+            continue
+
+        print(f"  -> submitting audio job for {url}")
+        err, flac_filename = enqueue_and_verify(url, "audio")
+        if err:
+            print(f"  -> FAILED: {err}", file=sys.stderr)
+            _mark_attempt(mkv_basename)
+        else:
+            print("  -> queued and verified audio")
+            changes_made = True
+            # Find the FLAC by video id so we pair correctly even when
+            # the title differs (retitled uploads, sanitization variance).
+            vid = _video_key(url)
+            flac_name = _find_flac_by_id(
+                _list_files(MUSIC_DIR, ".flac"), vid)
+            if flac_name is None and flac_filename:
+                if _ids_conflict(vid, _flac_id(os.path.splitext(flac_filename)[0])):
+                    print(f"  -> {flac_filename} belongs to another video; not pairing",
+                          file=sys.stderr)
+                    _mark_attempt(mkv_basename)
+                    continue
+                flac_name = flac_filename
+            _clear_attempts(mkv_basename)
+            if flac_name:
+                _add_pair(mkv_basename, flac_name, url=url)
+
+    # 3. Tags: give every FLAC an ALBUM so HEOS never groups it under "Unknown".
+    if _tag_library():
+        changes_made = True
+
+    # 4. Trigger HEOS reindex if anything changed.
+    if changes_made:
+        print("changes detected; triggering HEOS reindex")
+        reindex_result = _trigger_heos_reindex()
+        if reindex_result == "skipped":
+            print("HEOS reindex skipped (no API key configured)")
+        elif reindex_result == "ok":
+            print("HEOS reindex triggered")
+        else:
+            print(f"WARNING: {reindex_result}", file=sys.stderr)
+
+    return None
+
+
+# ---- main ----------------------------------------------------------------------
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0 if argv else 2
+
+    if argv[0] == "reconcile":
+        if len(argv) >= 2 and argv[1] == "--reset":
+            if len(argv) < 3:
+                print("usage: yt-grab reconcile --reset <video>", file=sys.stderr)
+                return 2
+            error = reconcile_reset(argv[2])
+            if error:
+                print(f"FAILED reconcile --reset: {error}", file=sys.stderr)
+                return 1
+            return 0
+        if len(argv) > 1:
+            print("usage: yt-grab reconcile", file=sys.stderr)
+            return 2
+        error = reconcile()
+        for line in free_space_report():
+            print(line)
+        if error:
+            print(f"FAILED reconcile: {error}", file=sys.stderr)
+            return 1
+        return 0
+
+    url, mode = argv[0], (argv[1] if len(argv) > 1 else "both")
+    if len(argv) > 2 or mode not in MODES:
+        print(f"usage: yt-grab <url> [{'|'.join(MODES)}]", file=sys.stderr)
+        return 2
+    if not url.startswith(("http://", "https://")):
+        print(f"yt-grab: not a URL: {url}", file=sys.stderr)
+        return 2
+
+    if mode == "both":
+        video_err = enqueue(url, "video")
+        if video_err:
+            print(f"FAILED {JOBS['video']['describe']}: {video_err}", file=sys.stderr)
+        else:
+            print(f"queued {JOBS['video']['describe']}")
+
+        audio_err, flac_filename = enqueue_and_verify(url, "audio")
+        if audio_err:
+            print(f"FAILED {JOBS['audio']['describe']}: {audio_err}", file=sys.stderr)
+        else:
+            print(f"queued and verified {JOBS['audio']['describe']}")
+            if flac_filename and not video_err:
+                _record_pair_for_url(url, flac_filename)
+
+        failed = bool(video_err or audio_err)
+    elif mode == "audio":
+        audio_err, flac_filename = enqueue_and_verify(url, "audio")
+        if audio_err:
+            print(f"FAILED {JOBS['audio']['describe']}: {audio_err}", file=sys.stderr)
+        else:
+            print(f"queued and verified {JOBS['audio']['describe']}")
+        failed = bool(audio_err)
+    else:
+        video_err = enqueue(url, "video")
+        if video_err:
+            print(f"FAILED {JOBS['video']['describe']}: {video_err}", file=sys.stderr)
+        else:
+            print(f"queued {JOBS['video']['describe']}")
+        failed = bool(video_err)
+
+    for line in free_space_report():
+        print(line)
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

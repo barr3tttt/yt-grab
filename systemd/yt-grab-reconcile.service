@@ -1,0 +1,9 @@
+[Unit]
+Description=yt-grab reconcile: sync YouTube video/audio libraries
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/yt-grab reconcile
+EnvironmentFile=-%h/.config/yt-grab/env

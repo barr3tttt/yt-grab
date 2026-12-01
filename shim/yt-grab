@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Laptop shim: run yt-grab on the media server over one multiplexed SSH
+# session. One code path - all preset logic lives in the server copy.
+# The SSH target defaults to the `pi` host alias; override with
+# YT_GRAB_SSH_TARGET (any ssh(1) host or alias).
+set -euo pipefail
+
+TARGET="${YT_GRAB_SSH_TARGET:-pi}"
+
+# Quote every arg so URLs with &, ?, etc. survive the remote shell.
+args=()
+for a in "$@"; do
+    args+=("$(printf '%q' "$a")")
+done
+
+exec ssh "$TARGET" "\$HOME/.local/bin/yt-grab ${args[*]-}"
